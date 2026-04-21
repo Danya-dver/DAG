@@ -1,0 +1,461 @@
+from datetime import datetime
+import html
+import logging
+import os
+import time
+
+import pendulum
+from airflow import DAG
+from airflow.operators.python_operator import PythonOperator
+from airflow.utils.email import send_email
+from airflow.utils.postgres_hook import PostgresHook
+
+
+EMAIL_LIST = ["Tyurin.Va.Vi@omega.sbrf.ru"]
+
+LOCAL_TZ = pendulum.timezone("Europe/Moscow")
+DAG_ID = os.path.basename(__file__).replace(".pyc", "").replace(".py", "")
+
+CONN_ID_ROZN_3 = "gp_vd_tech_rozn1_krb"
+CONN_ID_ROZN_5 = "gp_ld_tech_krb"
+EMAIL_SUBJECT = "Отчет EVO"
+
+default_args = {
+    "dag_name": DAG_ID,
+    "owner": "03645688",
+    "start_date": datetime(2026, 3, 3).replace(tzinfo=LOCAL_TZ),
+    "retries": 0,
+    "schedule": "00 9 * * *",
+    "description": "evo",
+    "pool": "etl_pool",
+    "priority_weight": 5,
+    "catchup": False,
+}
+
+logger = logging.getLogger(DAG_ID)
+
+
+SQL_REPORT_MAIN = """
+select * from s_grnplm_vd_rozn_mpp_aaas_core.t_reports_log t1
+where start_ts::date = current_date
+    and end_ts is not null
+    and t1.proc_name ilike 'GL_PROC_%'
+order by start_ts desc, step_name;
+
+select *
+from s_grnplm_vd_rozn_mpp_aaas_stg.etl_bk9scn
+WHERE scenariocd = 'VNVARC';
+
+select ab_test_id from s_grnplm_vd_rozn_mpp_aaas_core.tmp_evo_dic
+group by 1;
+
+with
+tmp01 as (
+    select
+        min(start_ts)::timestamp(0) as start_ts,
+        max(end_ts)::timestamp(0) as end_ts,
+        case
+            when proc_name = 'GL_PROC_EVO_BACK_UP' then 'BACK_UP'
+            when proc_name ilike 'SP_M%' then 'SBOL'
+            when proc_name ilike 'da_repcomm_segm' then 'CAMP'
+            when proc_name ilike 'gl_proc_cbro%' then 'APP'
+            when proc_name ilike 'GL_PROC_EVO_KPI%' then 'KPI'
+            when proc_name ilike 'GL_PROC_SCG%' then 'SCG'
+            when proc_name ilike 'GL_PROC_EXP%' then 'EXP'
+            when proc_name ilike 'GL_PROC_TM%' or proc_name ilike 'GL_PROC_AB%' then 'TM/COSTS'
+            when proc_name ilike 'GL_PROC_EVO%' and proc_name not ilike 'GL_PROC_EVO_SCG%' then 'EVO'
+        end as calc_type,
+        proc_name,
+        max(decode(step_name, 'ERROR', error_text, '')) as err_txt,
+        max(decode(step_name, 'ERROR', 1, 0)) as is_error
+    from s_grnplm_vd_rozn_mpp_aaas_core.t_reports_log as t1
+    where 1 = 1
+        and start_ts between current_date and current_date + interval '8hour'
+        and start_ts::date = current_date
+        and end_ts is not null
+        and (
+            proc_name in (
+                'GL_PROC_EVO_BACK_UP',
+                'GL_PROC_EVO_SCG_TRX_RESULTS_COLLECT',
+                'GL_PROC_EVO_BENCHMARK_CALC',
+                'GL_PROC_EVO_RULE_NO_ACTUAL_CLEAN',
+                'GL_PROC_EVO_CAMP_NO_ACTUAL_CLEAN',
+                'GL_PROC_EVO_RESULTS_MANUAL_CORR',
+                'GL_PROC_EVO_PROM_TBLS_UPDATE',
+                'GL_PROC_EVO_COST_CALC',
+                'GL_PROC_EVO_AGG_RESULTS_COLLECT',
+                'GL_PROC_EVO_CLN_HISTORY_COLLECT',
+                'GL_PROC_EVO_RESP_MAPP',
+                'GL_PROC_EVO_EXTRA_RESP_SOURCE_PREPARE',
+                'GL_PROC_EVO_DIFFICULT_RESP_COLLECT',
+                'GL_PROC_EVO_ADD_PARAMS_COLLECT',
+                'GL_PROC_EVO_ADD_SOURCES_PREPARE',
+                'GL_PROC_EVO_BASIC_RESP_COLLECT',
+                'GL_PROC_EVO_U_TEST_COLLECT',
+                'GL_PROC_EVO_EVK_MEMBERS_COLLECT',
+                'GL_PROC_EVO_DIC_PARAM_CLEAN',
+                'GL_PROC_EVO_AB_RULE_PARAM_CALC',
+                'GL_PROC_EVO_AB_RULE_DEFINE',
+                'GL_PROC_EVO_EVK_DIC_COLLECT',
+                'GL_PROC_EVO_EVK_SALT_COLLECT',
+                'GL_PROC_EVO_PRODCAT_COLLECT',
+                'GL_PROC_EVO_EXTRA_ADD_SOURCE_DIC'
+            )
+            or proc_name ilike 'GL_PROC_EXP%'
+            or proc_name ilike 'GL_PROC_SCG%'
+            or proc_name ilike 'GL_PROC_TM%'
+            or proc_name ilike 'GL_PROC_EVO_KPI%'
+            or proc_name ilike 'GL_PROC_AB%'
+            or proc_name ilike 'SP_M%'
+            or proc_name ilike 'gl_proc_cbro%'
+            or proc_name ilike 'da_repcomm_segm'
+        )
+    group by 3, 4
+),
+tmp02 as (
+    select *,
+           row_number() over (partition by calc_type order by start_ts desc) as rn
+    from tmp01
+),
+tmp03 as (
+    select
+        to_char(t1.start_ts::date, 'dd-mm-yyyy') as report_dt,
+        to_char(min(t1.start_ts), 'hh24:mi:ss') as start_ts,
+        to_char(max(t1.end_ts), 'hh24:mi:ss') as end_ts,
+        to_char(max(t1.end_ts) - min(t1.start_ts), 'hh24:mi:ss') as times,
+        t1.calc_type as calc_type,
+        case
+            when t2.proc_name in (
+                'GL_PROC_AB_TEST_COSTS_CALC',
+                'GL_PROC_EXP_EVK_COLLECT',
+                'GL_PROC_EVO_KPI_FORECAST',
+                'GL_PROC_SCG_METRICS_COLLECT',
+                'GL_PROC_EVO_BENCHMARK_CALC',
+                'GL_PROC_EVO_SCG_TRX_RESULTS_COLLECT',
+                'SP_MP_APP_METRIC',
+                'GL_PROC_EVO_BACK_UP',
+                'GL_PROC_CBRO_BASE',
+                'DA_REPCOMM_SEGM'
+            ) and t1.is_error = 0 then 'DONE'
+            else t2.proc_name
+        end as is_done,
+        t2.err_txt as err_txt
+    from tmp02 as t1
+    join tmp02 as t2
+        on t1.calc_type = t2.calc_type
+       and t2.rn = 1
+    group by 1, 5, 6, 7
+)
+select
+    coalesce(report_dt, '') as "ОтчетнаяДата",
+    coalesce(start_ts, '') as "Начало",
+    coalesce(end_ts, '') as "Окончание",
+    coalesce(times, '') as "Длительность",
+    calc_type as "Сценарий",
+    coalesce(is_done, '') as "Результат",
+    coalesce(err_txt, '') as "Ошибка"
+from (
+    select * from unnest(array['BACK_UP', 'EVO', 'EXP', 'KPI', 'SCG', 'TM/COSTS', 'APP', 'SBOL', 'CAMP']) as calc_type
+) as t1
+left join tmp03 as t2 using(calc_type)
+order by 5, 1;
+"""
+
+SQL_PREPARE_ROZN_5 = """
+drop table if exists tmp_tablename;
+create temp table tmp_tablename as
+with
+tmp01 as (
+    select
+        unnest(array[
+            'da_dic_product',
+            'da_dic_product_new',
+            'dm_union_campaign_manual_history_epk',
+            'gl_evo_camp_2_rules',
+            'gl_evo_ecosystem_resp_rules',
+            'gl_evo_extra_source_rules',
+            'gl_evo_metrics_2_rules',
+            'gl_evo_response_type_dic',
+            'gl_evo_resp_rules',
+            'gl_evo_sale_link_2_rules',
+            'gl_evo_trx_mech_resp_rules',
+            'gl_evo_trx_scg_rules',
+            'gl_evo_universe_tables',
+            'ref_union_campaign_manual_dic',
+            'gl_evk_camp_members_uniq',
+            'gl_evo_agg_results',
+            'gl_evo_benchmark',
+            'gl_evo_campaign_results',
+            'gl_evo_dic',
+            'gl_evo_dic_sk',
+            'gl_evo_kpi',
+            'gl_evo_kpi_ab_test_link',
+            'gl_evo_kpi_cln',
+            'gl_evo_kpi_detail',
+            'gl_evo_kpi_forecast',
+            'gl_evo_monthly_results',
+            'gl_evo_resp_cln',
+            'gl_evo_resp_cln_month',
+            'gl_evo_resp_detail',
+            'gl_evo_salt_hist',
+            'nrv_aggr_cost_v4_epk',
+            'nrv_costs',
+            'tav_tm_funnel',
+            'tav_tm_funnel_aggr',
+            'evk_dic_exp',
+            'evk_hist_exp',
+            'nrv_base_experiment_sbernba',
+            'evk_dic_scg',
+            'evk_hist_scg',
+            'gl_evo_metric_scg',
+            'mp_app_banners_actual',
+            'mp_app_banners_buket',
+            'mp_app_banners_case_constr',
+            'mp_app_banners_metric',
+            'mp_app_banners_pre_det',
+            'mp_camp_product_list'
+        ]) as tablename,
+        unnest(array[
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            901763502, 901763502, 901763502, 901763502, 901763502, 901763502,
+            901763502, 901763502, 901763502, 901763502, 901763502, 901763502,
+            901763502, 901763502, 901763502, 901763502,
+            901763504, 901763504, 901763504, 901763504,
+            901763507, 901763507, 901763507,
+            901763508, 901763508, 901763508,
+            901763509, 901763509, 901763509, 901763509, 901763509, 901763509
+        ]) as id_statistics
+),
+tmp02 as (
+    select dm_name
+    from s_grnplm_vd_rozn_mpp_log_vd.tech_usr_log as t1
+    where log_dt >= current_date - 2
+    group by 1
+)
+select
+    t1.tablename,
+    t1.id_statistics,
+    'GP_MAT_' || upper(t1.tablename) as dm_name,
+    count(t2.dm_name) as cnt
+from tmp01 as t1
+left join tmp02 as t2
+    on t2.dm_name ilike '%' || t1.tablename || '_U_SKLGRNPLM_S_VD_ROZN_MPP%'
+group by 1, 2;
+
+analyse tmp_tablename;
+
+drop table if exists tmp_log;
+create temp table tmp_log as
+select t2.*
+from tmp_tablename as t1
+join s_grnplm_vd_rozn_mpp_daas_hdp_vd.tech_hdp_table_running as t2 using(tablename)
+where t2.start_ts >= current_date;
+
+analyse tmp_log;
+
+select
+    t1.id_statistics,
+    case
+        when t1.id_statistics = -1 then 'dic'
+        when t1.id_statistics = 901763504 then 'tm/costs'
+        when t1.id_statistics = 901763507 then 'exp'
+        when t1.id_statistics = 901763508 then 'scg'
+        when t1.id_statistics = 901763509 then 'sbol'
+        when t1.id_statistics = 901763502 and t1.tablename ilike '%kpi%' then 'kpi'
+        when t1.id_statistics = 901763502 then 'evo'
+        else '-'
+    end as tablegroup,
+    t1.tablename,
+    t1.dm_name,
+    t1.cnt,
+    t2.start_ts::timestamp(0) as start_ts,
+    t2.end_ts::timestamp(0) as end_ts,
+    coalesce(t2.status, 'N') as status,
+    t2.error_text,
+    row_number() over (partition by t1.id_statistics, t1.tablename order by t2.end_ts desc) as rn
+from tmp_tablename as t1
+full join tmp_log as t2 using(tablename)
+order by 1, 2, 4, 5, 3;
+"""
+
+SQL_REPORT_ROZN_5 = """
+select ctl as id_statistics, tbl as tablename, cnt as cnt
+from (
+    select coalesce(null, -1) as ctl, 'da_dic_product' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.da_dic_product union all
+    select coalesce(null, -1) as ctl, 'da_dic_product_new' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.da_dic_product_new union all
+    select coalesce(null, -1) as ctl, 'gl_evo_response_type_dic' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_response_type_dic union all
+    select coalesce(null, -1) as ctl, 'gl_evo_sale_link_2_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_sale_link_2_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_camp_2_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_camp_2_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_resp_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_resp_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_trx_mech_resp_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_trx_mech_resp_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_trx_scg_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_trx_scg_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_universe_tables' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_universe_tables union all
+    select coalesce(null, -1) as ctl, 'gl_evo_ecosystem_resp_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_ecosystem_resp_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_extra_source_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_extra_source_rules union all
+    select coalesce(null, -1) as ctl, 'gl_evo_metrics_2_rules' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_metrics_2_rules union all
+    select coalesce(null, -1) as ctl, 'ref_union_campaign_manual_dic' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.ref_union_campaign_manual_dic union all
+    select coalesce(null, -1) as ctl, 'dm_union_campaign_manual_history_epk' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.dm_union_campaign_manual_history_epk where start_dt >= date '2024-10-01' union all
+    select coalesce(901763504, -1) as ctl, 'tav_tm_funnel' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.tav_tm_funnel where last_call >= date '2024-10-01' union all
+    select coalesce(901763504, -1) as ctl, 'tav_tm_funnel_aggr' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.tav_tm_funnel_aggr union all
+    select coalesce(901763504, -1) as ctl, 'nrv_aggr_cost_v4_epk' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.nrv_aggr_cost_v4_epk where report_dt >= date '2024-10-01' union all
+    select coalesce(901763504, -1) as ctl, 'nrv_costs' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.nrv_costs where report_dt >= date '2024-10-01' union all
+    select coalesce(901763508, -1) as ctl, 'evk_dic_scg' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.evk_dic_scg union all
+    select coalesce(901763508, -1) as ctl, 'evk_hist_scg' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.evk_hist_scg where start_dt >= date '2024-10-01' union all
+    select coalesce(901763508, -1) as ctl, 'gl_evo_metric_scg' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_metric_scg where resp_months >= date '2024-10-01' union all
+    select coalesce(901763507, -1) as ctl, 'nrv_base_experiment_sbernba' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.nrv_base_experiment_sbernba where day_part >= date '2024-10-01' union all
+    select coalesce(901763507, -1) as ctl, 'evk_dic_exp' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.evk_dic_exp union all
+    select coalesce(901763507, -1) as ctl, 'evk_hist_exp' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.evk_hist_exp where start_dt >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_salt_hist' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_salt_hist where report_dt >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_dic_sk' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_dic_sk union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_dic' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_dic union all
+    select coalesce(901763502, -1) as ctl, 'gl_evk_camp_members_uniq' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evk_camp_members_uniq where camp_start_dt >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_resp_detail' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_resp_detail where response_dt >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_resp_cln_month' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_resp_cln_month where resp_month >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_resp_cln' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_resp_cln where first_response_dt >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_monthly_results' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_monthly_results union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_agg_results' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_agg_results union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_benchmark' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_benchmark union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_campaign_results' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_campaign_results union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_kpi_ab_test_link' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_kpi_ab_test_link union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_kpi_cln' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_kpi_cln where resp_month >= date '2024-10-01' union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_kpi_detail' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_kpi_detail union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_kpi' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_kpi union all
+    select coalesce(901763502, -1) as ctl, 'gl_evo_kpi_forecast' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.gl_evo_kpi_forecast union all
+    select coalesce(901763509, -1) as ctl, 'mp_app_banners_actual' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.mp_app_banners_actual where evt_dt >= date '2024-10-01' union all
+    select coalesce(901763509, -1) as ctl, 'mp_app_banners_buket' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.mp_app_banners_buket where evt_dt >= date '2024-10-01' union all
+    select coalesce(901763509, -1) as ctl, 'mp_app_banners_case_constr' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.mp_app_banners_case_constr union all
+    select coalesce(901763509, -1) as ctl, 'mp_app_banners_metric' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.mp_app_banners_metric where date_num >= date '2024-10-01' union all
+    select coalesce(901763509, -1) as ctl, 'mp_app_banners_pre_det' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.mp_app_banners_pre_det where evt_dt >= date '2024-10-01' union all
+    select coalesce(901763509, -1) as ctl, 'mp_camp_product_list' as tbl, count(*) as cnt from s_grnplm_vd_rozn_mpp_aaas_core.mp_camp_product_list
+) as t1
+order by 1, 2;
+"""
+
+
+def get_postgres_connection(conn_id: str, max_retries: int = 5, retry_delay_sec: int = 5):
+    retries = 0
+    while retries < max_retries:
+        try:
+            pg_hook = PostgresHook(postgres_conn_id=conn_id, connect_timeout=90)
+            conn = pg_hook.get_conn()
+            conn.autocommit = True
+            return conn
+        except Exception as exc:
+            retries_left = max_retries - retries - 1
+            logger.warning(
+                "Ошибка подключения к БД (%s). Осталось попыток: %s/%s. Ошибка: %s",
+                conn_id,
+                retries_left,
+                max_retries,
+                exc,
+            )
+            time.sleep(retry_delay_sec)
+            retries += 1
+
+    raise Exception(
+        f"Произошла ошибка при попытке подключения к БД "
+        f"(подключение - {conn_id}) во время работы {DAG_ID}. "
+        f"Детальная информация находится в журналах."
+    )
+
+
+def execute_query(conn_id: str, query: str, fetch: bool = True):
+    conn = get_postgres_connection(conn_id)
+    with conn:
+        with conn.cursor() as cursor:
+            cursor.execute(query)
+            if fetch:
+                return cursor.fetchall()
+    return None
+
+
+def build_html_table(headers, rows):
+    header_html = "".join(f"<th>{html.escape(str(col))}</th>" for col in headers)
+
+    body_html = "".join(
+        "<tr>"
+        + "".join(f"<td>{html.escape('' if value is None else str(value))}</td>" for value in row)
+        + "</tr>"
+        for row in rows
+    )
+
+    return (
+        "<table border='1' cellspacing='0' cellpadding='4'>"
+        f"<tr>{header_html}</tr>"
+        f"{body_html}"
+        "</table>"
+    )
+
+
+def build_email_body(main_rows, rozn5_rows):
+    main_headers = [
+        "Отчетная дата",
+        "Начало",
+        "Окончание",
+        "Длительность",
+        "Сценарий",
+        "Результат",
+        "Ошибка",
+    ]
+
+    rozn5_headers = [
+        "id_statistics",
+        "tablename",
+        "cnt",
+    ]
+
+    main_table = build_html_table(main_headers, main_rows)
+    rozn5_table = build_html_table(rozn5_headers, rozn5_rows)
+
+    return f"""
+    <h4>Добрый день!</h4>
+    <p>Отчет EVO</p>
+    {main_table}
+    <br>
+    <p>Дополнительная таблица:</p>
+    {rozn5_table}
+    <br>
+    <p>Хорошего дня!</p>
+    """
+
+
+def send_evo_report():
+    logger.info("Старт формирования отчета EVO")
+
+    main_result = execute_query(CONN_ID_ROZN_3, SQL_REPORT_MAIN, fetch=True)
+    logger.info("Основной отчет получен")
+
+    execute_query(CONN_ID_ROZN_5, SQL_PREPARE_ROZN_5, fetch=False)
+    logger.info("Подготовительный SQL для rozn_5 выполнен")
+
+    rozn5_result = execute_query(CONN_ID_ROZN_5, SQL_REPORT_ROZN_5, fetch=True)
+    logger.info("Отчет по rozn_5 получен")
+
+    message = build_email_body(main_result, rozn5_result)
+
+    send_email(
+        EMAIL_LIST,
+        EMAIL_SUBJECT,
+        message,
+        mime_charset="utf-8",
+    )
+
+    logger.info("Письмо успешно отправлено")
+
+
+dag = DAG(
+    dag_id=default_args["dag_name"],
+    default_args=default_args,
+    description=default_args["description"],
+    schedule_interval=default_args["schedule"],
+    catchup=default_args["catchup"],
+    max_active_runs=1,
+)
+
+send_evo_report_task = PythonOperator(
+    task_id="send_query_result",
+    dag=dag,
+    python_callable=send_evo_report,
+)
+
+send_evo_report_task
